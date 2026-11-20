@@ -1,9 +1,11 @@
 """请求/响应模型。"""
 from __future__ import annotations
 
+import base64
+import binascii
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .planner import MAX_VOLUMES
 
@@ -95,3 +97,55 @@ class ReceiptOut(BaseModel):
     applied: dict
     state: StateOut
     plan: PlanOut = Field(description="按带头新位置重排后的计划")
+
+
+# ---------- 归档（只追加磁带镜像） ----------
+
+
+class ArchiveIn(BaseModel):
+    """归档员提交：文件名 + Base64 编码的内容。"""
+
+    file: str = Field(min_length=1, max_length=255, description="文件名")
+    content_base64: str = Field(description="文件内容（Base64 编码）")
+
+    @field_validator("content_base64")
+    @classmethod
+    def _check_base64(cls, v: str) -> str:
+        try:
+            base64.b64decode(v, validate=True)
+        except (binascii.Error, ValueError):
+            raise ValueError("content_base64 不是合法的 Base64 编码")
+        return v
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [{"file": "report.txt", "content_base64": "aGVsbG8sIHRhcGUh"}]
+        }
+    }
+
+
+class ArchiveOut(BaseModel):
+    file: str
+    volume: int = Field(description="卷号")
+    position: int = Field(description="卷内序号（绝不复用）")
+    size: int = Field(description="内容字节数")
+    sha256: str = Field(description="内容 SHA-256（归档员可留档核对）")
+
+
+class CatalogOut(BaseModel):
+    """重启后只凭镜像重建的归档目录。"""
+
+    volume: int = Field(description="本卷卷号")
+    next_position: int = Field(description="下一条记录将占用的卷内序号")
+    copies: list[CopyIn] = Field(
+        description="通过完整性校验的副本（与取回接口一致的副本格式，可直接用于 POST /jobs）"
+    )
+    damaged: list[int] = Field(description="损坏或半写记录的卷内序号（未收入目录）")
+
+
+class RecordOut(BaseModel):
+    file: str
+    volume: int
+    position: int
+    content_base64: str = Field(description="文件内容（Base64 编码）")
+    sha256: str = Field(description="内容 SHA-256")

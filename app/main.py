@@ -1,11 +1,27 @@
-"""FastAPI 入口：模拟磁带机，支撑值班员逐步取回文件。"""
+"""FastAPI 入口：模拟磁带机，支撑值班员逐步取回文件；归档员向只追加磁带镜像写入副本。"""
 from __future__ import annotations
+
+import base64
+import hashlib
+import os
 
 from fastapi import FastAPI, HTTPException, Response, status
 from fastapi.responses import RedirectResponse
 
 from .planner import MAX_VOLUMES, Plan, Step
-from .schemas import JobIn, JobOut, PlanOut, ReceiptIn, ReceiptOut, StateOut, StepOut
+from .schemas import (
+    ArchiveIn,
+    ArchiveOut,
+    CatalogOut,
+    JobIn,
+    JobOut,
+    PlanOut,
+    ReceiptIn,
+    ReceiptOut,
+    RecordOut,
+    StateOut,
+    StepOut,
+)
 from .state import (
     CopyRecord,
     Job,
@@ -14,6 +30,7 @@ from .state import (
     NoPendingStepError,
     store,
 )
+from .tape import MAX_DATA_BYTES, DamagedRecordError, TapeImage, UnknownPositionError
 
 app = FastAPI(
     title="磁带机取回模拟器",
@@ -22,8 +39,16 @@ app = FastAPI(
         "值班员逐步回报读带结果：失败同样推进带头并停用出错副本；"
         "每步按带头新位置重排剩余文件，并列出已无副本可读的文件。"
         "只有当前计划第一步的回执会推进进度。"
+        "另设一卷只追加磁带镜像：归档员提交文件名与 Base64 内容，拿回卷号与卷内序号；"
+        "重启后只凭镜像重建目录，损坏或半写的记录单列，不占序号的完好副本照常找回。"
     ),
-    version="1.0.0",
+    version="1.1.0",
+)
+
+# 只追加磁带镜像（一卷）：路径与卷号可用环境变量覆盖
+tape = TapeImage(
+    os.environ.get("TAPE_IMAGE", "data/tape-volume-1.img"),
+    volume=int(os.environ.get("TAPE_VOLUME", "1")),
 )
 
 
@@ -193,3 +218,70 @@ def post_receipt(body: ReceiptIn) -> ReceiptOut:
 def delete_job() -> Response:
     store.reset()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ---------- 归档（只追加磁带镜像） ----------
+
+
+@app.post(
+    "/archive",
+    status_code=status.HTTP_201_CREATED,
+    response_model=ArchiveOut,
+    summary="归档：把文件（Base64）追加写入磁带镜像，返回卷号与卷内序号",
+)
+def archive_file(body: ArchiveIn) -> ArchiveOut:
+    data = base64.b64decode(body.content_base64, validate=True)
+    if len(data) > MAX_DATA_BYTES:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"内容 {len(data)} 字节，超过单条记录上限 {MAX_DATA_BYTES} 字节",
+        )
+    file = body.file.strip()
+    if not file:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "文件名不能为空")
+    volume, position = tape.append(file, data)
+    return ArchiveOut(
+        file=file,
+        volume=volume,
+        position=position,
+        size=len(data),
+        sha256=hashlib.sha256(data).hexdigest(),
+    )
+
+
+@app.get(
+    "/archive/catalog",
+    response_model=CatalogOut,
+    summary="归档目录：只含通过完整性校验的副本（沿用取回接口副本格式），另列损坏/半写序号",
+)
+def archive_catalog() -> CatalogOut:
+    return CatalogOut(**tape.catalog())
+
+
+@app.get(
+    "/archive/records/{position}",
+    response_model=RecordOut,
+    summary="按卷内序号读回一份副本的内容（读回时重新校验完整性）",
+    responses={
+        404: {"description": "镜像中不存在该序号"},
+        410: {"description": "该序号的记录损坏或只写了一半"},
+    },
+)
+def read_record(position: int) -> RecordOut:
+    try:
+        file, volume, data = tape.read(position)
+    except UnknownPositionError:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, f"卷内序号 {position} 不在镜像中"
+        )
+    except DamagedRecordError:
+        raise HTTPException(
+            status.HTTP_410_GONE, f"卷内序号 {position} 的记录损坏或只写了一半，未通过完整性校验"
+        )
+    return RecordOut(
+        file=file,
+        volume=volume,
+        position=position,
+        content_base64=base64.b64encode(data).decode("ascii"),
+        sha256=hashlib.sha256(data).hexdigest(),
+    )

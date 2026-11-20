@@ -5,4 +5,12 @@ services:
     container_name: tape-drive-sim
     ports:
       - "8000:8000"
+    environment:
+      TAPE_IMAGE: /data/tape-volume-1.img  # 只追加磁带镜像（一卷）
+      TAPE_VOLUME: "1"                     # 空镜像建卷时使用的卷号
+    volumes:
+      - tape-data:/data                    # 镜像持久化：容器重启后凭它重建归档目录
     restart: unless-stopped
+
+volumes:
+  tape-data:
